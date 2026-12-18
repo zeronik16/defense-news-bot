@@ -13,6 +13,7 @@ keywords.txt 의 키워드로 구글 뉴스 RSS를 확인하고,
   MAX_AGE_HOURS        이 시간보다 오래된 기사는 무시 (기본 12)
   MAX_PER_RUN          한 번 실행에 보낼 최대 기사 수 (기본 15)
   SIM_THRESHOLD        제목이 이만큼 비슷하면 같은 사건으로 묶음 (0~1, 기본 0.7)
+  OLD_YEAR_FILTER      제목에 2년 이상 지난 연도만 있으면 옛날 기사로 보고 건너뜀 (기본 true)
 
 실행 옵션
   --test     텔레그램 연결 확인용 테스트 메시지만 보냄
@@ -52,24 +53,37 @@ MAX_AGE_HOURS = float(os.getenv("MAX_AGE_HOURS") or 12)
 MAX_PER_RUN = int(os.getenv("MAX_PER_RUN") or 15)
 SIM_THRESHOLD = float(os.getenv("SIM_THRESHOLD") or 0.7)
 RECENT_HOURS = 24  # 이 시간 안에 보낸 기사와 비슷하면 다시 보내지 않음
+OLD_YEAR_FILTER = env_bool("OLD_YEAR_FILTER", True)
 
 
 # ---------------------------------------------------------------- 키워드
 def load_keywords(path=KEYWORDS_FILE):
-    """한 줄에 하나. '#'으로 시작하면 주석, '-'로 시작하면 제외 키워드."""
-    include, exclude = [], []
+    """한 줄에 하나. '#' 주석, '-단어' 제외 키워드, '-@언론사' 그 언론사 기사 제외."""
+    include, exclude, bad_sources = [], [], []
     with open(path, encoding="utf-8") as f:
         for line in f:
             s = line.strip()
             if not s or s.startswith("#"):
                 continue
-            if s.startswith("-"):
+            if s.startswith("-@"):
+                w = s[2:].strip()
+                if w:
+                    bad_sources.append(w)
+            elif s.startswith("-"):
                 w = s[1:].strip()
                 if w:
                     exclude.append(w)
             elif s not in include:
                 include.append(s)
-    return include, exclude
+    return include, exclude, bad_sources
+
+
+def is_old_news(title, now_year):
+    """제목에 나오는 연도가 모두 2년 이상 지난 해면 옛날 기사로 봄.
+    예) 2026년에 '2023년 상반기 신규직원 모집' → 옛날 기사
+        '2023년 계약한 K2, 2026년 인도' → 최근 연도가 있으니 통과"""
+    years = [int(y) for y in re.findall(r"(?<!\d)(20\d{2})\s*년(?!대)", title)]
+    return bool(years) and max(years) <= now_year - 2
 
 
 def squash(text):
@@ -165,10 +179,17 @@ def parse_feed(data):
     return items
 
 
-def fetch_feed(keyword):
+def fetch_feed(keyword, retries=2):
+    """구글 뉴스가 가끔 응답하지 않거나 거절하므로 한 번 더 시도함."""
     req = urllib.request.Request(feed_url(keyword), headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return parse_feed(r.read())
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return parse_feed(r.read())
+        except Exception:
+            if attempt == retries - 1:
+                raise
+            time.sleep(3)
 
 
 # ---------------------------------------------------------------- 기록
@@ -240,10 +261,12 @@ def format_item(item, others=()):
 
 
 # ---------------------------------------------------------------- 메인
-def collect(include, exclude, fetch=fetch_feed):
+def collect(include, exclude, fetch=fetch_feed, bad_sources=()):
     now = datetime.now(timezone.utc)
     max_age = timedelta(hours=MAX_AGE_HOURS)
     excl = [squash(w) for w in exclude]
+    bad = [squash(w) for w in bad_sources]
+    now_year = datetime.now(KST).year
     found, failures = {}, 0
     for kw in include:
         try:
@@ -258,6 +281,10 @@ def collect(include, exclude, fetch=fetch_feed):
             if TITLE_MATCH_ONLY and k not in st:
                 continue
             if any(x in st for x in excl):
+                continue
+            if bad and any(x == squash(it["source"]) for x in bad):
+                continue
+            if OLD_YEAR_FILTER and is_old_news(it["title"], now_year):
                 continue
             if it["published"] and now - it["published"] > max_age:
                 continue
@@ -279,7 +306,7 @@ def main(argv):
         print("TELEGRAM_BOT_TOKEN 과 TELEGRAM_CHAT_ID 를 설정하세요.", file=sys.stderr)
         return 2
 
-    include, exclude = load_keywords()
+    include, exclude, bad_sources = load_keywords()
 
     if "--test" in argv:
         ok = tg_send("✅ 국방 뉴스 봇 연결 확인\n키워드: " + html.escape(", ".join(include)),
@@ -291,7 +318,12 @@ def main(argv):
         print("keywords.txt 에 키워드가 없습니다.", file=sys.stderr)
         return 2
 
-    items = collect(include, exclude)
+    try:
+        items = collect(include, exclude, bad_sources=bad_sources)
+    except RuntimeError as e:
+        # 구글 뉴스 일시 장애: 실패로 표시하지 않고 다음 실행에 다시 시도 (기록은 그대로)
+        print(f"::warning::{e} — 다음 실행에 다시 시도합니다.")
+        return 0
     state = load_seen()
     first_run = state is None
     seen, recent = state if state else ({}, {})
@@ -310,6 +342,7 @@ def main(argv):
         # 첫 실행에는 지금 있는 기사를 '본 것'으로만 기록하고, 시작 알림만 보냄
         msg = (f"🛰 국방 뉴스 봇 시작\n키워드: {html.escape(', '.join(include))}"
                + (f"\n제외: {html.escape(', '.join(exclude))}" if exclude else "")
+               + (f"\n제외 언론사: {html.escape(', '.join(bad_sources))}" if bad_sources else "")
                + f"\n지금부터 새로 올라오는 기사를 알려드릴게요. (현재 {len(groups)}건은 건너뜀)")
         if dry:
             print(msg)
