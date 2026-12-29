@@ -22,7 +22,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with:
+          ref: main             # 대기하는 동안 바뀐 최신 기록으로 시작
 
       - name: Run bot
         env:
@@ -43,9 +45,17 @@ jobs:
         run: |
           git config user.name "news-bot"
           git config user.email "news-bot@users.noreply.github.com"
-          git add seen.json
-          if ! git diff --cached --quiet; then
-            git commit -m "update seen.json [skip ci]"
-            git pull --rebase
-            git push
-          fi
+          cp seen.json /tmp/seen.mine.json 2>/dev/null || exit 0
+          grep -q -- "--merge-seen" defense_news_bot.py || { echo "::warning::defense_news_bot.py 를 새 버전으로 올려주세요."; exit 0; }
+          # 다른 실행이 먼저 저장했으면 최신 기록에 합쳐서 다시 시도
+          for i in 1 2 3; do
+            git fetch -q origin main
+            git reset -q --hard origin/main
+            python3 defense_news_bot.py --merge-seen /tmp/seen.mine.json
+            git add seen.json
+            git diff --cached --quiet && exit 0
+            git commit -q -m "update seen.json [skip ci]"
+            git push -q origin HEAD:main && exit 0
+            sleep 5
+          done
+          echo "::warning::seen.json 저장 실패 — 다음 실행에 다시 시도합니다."
