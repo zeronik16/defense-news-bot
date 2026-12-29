@@ -18,6 +18,7 @@ keywords.txt 의 키워드로 구글 뉴스 RSS를 확인하고,
 실행 옵션
   --test     텔레그램 연결 확인용 테스트 메시지만 보냄
   --dry-run  보내지 않고 화면에 출력만 함 (seen.json 도 바꾸지 않음)
+  --merge-seen 파일  다른 실행이 저장한 seen.json 과 합침 (워크플로 저장 단계용)
 """
 import html
 import json
@@ -214,6 +215,23 @@ def save_seen(seen, recent):
         f.write("\n")
 
 
+def merge_seen(other_path):
+    """저장소의 최신 seen.json 에 이번 실행의 기록을 합침 (둘 다 남기고, 시각은 늦은 쪽)."""
+    try:
+        with open(other_path, encoding="utf-8") as f:
+            other = json.load(f)
+    except (OSError, ValueError):
+        return
+    cur = load_seen() or ({}, {})
+    merged = []
+    for mine, theirs in zip(cur, (other.get("ids", {}), other.get("recent", {}))):
+        m = dict(mine)
+        for k, t in theirs.items():
+            m[k] = max(t, m.get(k, 0))
+        merged.append(m)
+    save_seen(*merged)
+
+
 def item_keys(item):
     return ["g:" + item["guid"], "t:" + norm_title(item["title"])]
 
@@ -299,6 +317,9 @@ def collect(include, exclude, fetch=fetch_feed, bad_sources=()):
 
 
 def main(argv):
+    if "--merge-seen" in argv:
+        merge_seen(argv[argv.index("--merge-seen") + 1])
+        return 0
     dry = "--dry-run" in argv
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
